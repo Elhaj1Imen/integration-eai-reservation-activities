@@ -1,0 +1,539 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:doc="http://www.mulesoft.org/schema/mule/doc"
+      xmlns:email="http://www.mulesoft.org/schema/mule/email"
+      xmlns:vm="http://www.mulesoft.org/schema/mule/vm"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:db="http://www.mulesoft.org/schema/mule/db"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+        http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd
+        http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+        http://www.mulesoft.org/schema/mule/vm http://www.mulesoft.org/schema/mule/vm/current/mule-vm.xsd
+        http://www.mulesoft.org/schema/mule/email http://www.mulesoft.org/schema/mule/email/current/mule-email.xsd">
+
+    <!-- ==================== GLOBAL ELEMENTS ==================== -->
+    <configuration-properties doc:name="Configuration properties" file="application.properties"/>
+
+    <http:listener-config name="HTTP_Listener_config" doc:name="HTTP Listener config">
+        <http:listener-connection host="0.0.0.0" port="${http.port}"/>
+    </http:listener-config>
+
+    <db:config name="MySQL_Database_Config" doc:name="Database Config">
+        <db:my-sql-connection host="${db.host}" port="${db.port}"
+                              user="${db.user}" password="${db.password}"
+                              database="${db.database}"/>
+    </db:config>
+
+    <http:request-config name="Stripe_HTTP_Request_Config" doc:name="HTTP Request configuration" basePath="/v1">
+        <http:request-connection protocol="HTTPS" host="${stripe.host}" port="443"/>
+    </http:request-config>
+
+    <http:request-config name="Google_Calendar_Request_Config" doc:name="HTTP Request configuration" basePath="/calendar/v3">
+        <http:request-connection protocol="HTTPS" host="${gcal.host}" port="443"/>
+    </http:request-config>
+
+    <vm:config name="VM_Config" doc:name="VM Config">
+        <vm:queues>
+            <vm:queue queueName="confirmation-queue" queueType="TRANSIENT"/>
+            <vm:queue queueName="echec-queue" queueType="TRANSIENT"/>
+        </vm:queues>
+    </vm:config>
+
+    <email:smtp-config name="Gmail_SMTP_Config" doc:name="Email SMTP">
+        <email:smtp-connection host="${gmail.host}" port="${gmail.port}"
+                               user="${gmail.user}" password="${gmail.app.password}">
+            <email:properties>
+                <email:property key="mail.smtp.starttls.enable" value="true"/>
+            </email:properties>
+        </email:smtp-connection>
+    </email:smtp-config>
+
+    <!-- ==================== FLOW 0 : CONSULTATION GET /reservations ==================== -->
+    <flow name="get-reservations-flow" doc:name="get-reservations-flow">
+        <http:listener doc:name="Listener GET /reservations" config-ref="HTTP_Listener_config" path="/reservations" allowedMethods="GET"/>
+
+        <db:select config-ref="MySQL_Database_Config" doc:name="Select Toutes Reservations">
+            <db:sql><![CDATA[SELECT * FROM reservations ORDER BY id_reservation DESC]]></db:sql>
+        </db:select>
+
+        <ee:transform doc:name="Format Liste Reservations JSON">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload default []]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+    </flow>
+
+    <!-- ==================== FLOW 1 : POINT D'ENTREE & ORCHESTRATION ==================== -->
+    <flow name="main-reservation-flow" doc:name="main-reservation-flow">
+        <http:listener doc:name="Listener POST /reservations" config-ref="HTTP_Listener_config" path="/reservations" allowedMethods="POST">
+            <http:response statusCode="#[vars.httpStatus default 200]"/>
+        </http:listener>
+
+        <set-variable variableName="reqPayload" value="#[payload]" doc:name="Set reqPayload"/>
+
+        <choice doc:name="Validation Payload">
+            <when expression="#[isEmpty(vars.reqPayload.id_activite) or isEmpty(vars.reqPayload.client_nom) or isEmpty(vars.reqPayload.client_email)]">
+                <set-variable variableName="httpStatus" value="400" doc:name="Set HTTP 400"/>
+                <ee:transform doc:name="Erreur Validation JSON">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    statut: "ERREUR_VALIDATION",
+    message: "Les champs id_activite, client_nom et client_email sont obligatoires."
+}]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+            </when>
+            <otherwise>
+                <db:select config-ref="MySQL_Database_Config" target="activiteList" doc:name="Select Activite">
+                    <db:sql><![CDATA[SELECT * FROM activites WHERE id_activite = :id]]></db:sql>
+                    <db:input-parameters><![CDATA[#[{ id: vars.reqPayload.id_activite }]]]></db:input-parameters>
+                </db:select>
+
+                <choice doc:name="Verification Disponibilite">
+                    <when expression="#[isEmpty(vars.activiteList) or vars.activiteList[0].places_restantes &lt;= 0]">
+                        <set-variable variableName="httpStatus" value="409" doc:name="Set HTTP 409"/>
+                        <ee:transform doc:name="Activite Complete JSON">
+                            <ee:message>
+                                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    statut: "COMPLET",
+    message: "Activité introuvable ou plus aucune place disponible."
+}]]></ee:set-payload>
+                            </ee:message>
+                        </ee:transform>
+                    </when>
+                    <otherwise>
+                        <set-variable variableName="activite" value="#[vars.activiteList[0]]" doc:name="Set activite"/>
+
+                        <db:select config-ref="MySQL_Database_Config" target="doublonRes" doc:name="Verifier Doublon Nom Client">
+                            <db:sql><![CDATA[SELECT id_reservation
+FROM reservations
+WHERE LOWER(TRIM(client_nom)) = LOWER(TRIM(:nom))
+  AND statut IN ('EN_ATTENTE', 'PAYEE')
+LIMIT 1]]></db:sql>
+                            <db:input-parameters><![CDATA[#[{
+                                nom: vars.reqPayload.client_nom
+                            }]]]></db:input-parameters>
+                        </db:select>
+
+                        <choice doc:name="Choice Doublon Reservation">
+                            <when expression="#[not isEmpty(vars.doublonRes)]">
+                                <set-variable variableName="httpStatus" value="409" doc:name="Set HTTP 409 Doublon"/>
+                                <ee:transform doc:name="Erreur Doublon JSON">
+                                    <ee:message>
+                                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    statut: "DOUBLON_RESERVATION",
+    message: "Ce nom de client existe déjà dans une réservation active.",
+    reservation_existante_id: vars.doublonRes[0].id_reservation
+}]]></ee:set-payload>
+                                    </ee:message>
+                                </ee:transform>
+                            </when>
+                            <otherwise>
+                                <db:update config-ref="MySQL_Database_Config" doc:name="Decrementer Places">
+                                    <db:sql><![CDATA[UPDATE activites SET places_restantes = places_restantes - 1 WHERE id_activite = :id]]></db:sql>
+                                    <db:input-parameters><![CDATA[#[{ id: vars.activite.id_activite }]]]></db:input-parameters>
+                                </db:update>
+
+                                <db:insert config-ref="MySQL_Database_Config" autoGenerateKeys="true" target="insertRes" doc:name="Insert Reservation EN_ATTENTE">
+                                    <db:sql><![CDATA[INSERT INTO reservations (id_activite, client_nom, client_email, statut) VALUES (:id_act, :nom, :email, 'EN_ATTENTE')]]></db:sql>
+                                    <db:input-parameters><![CDATA[#[{
+                                        id_act: vars.activite.id_activite,
+                                        nom: vars.reqPayload.client_nom,
+                                        email: vars.reqPayload.client_email
+                                    }]]]></db:input-parameters>
+                                </db:insert>
+
+                                <set-variable variableName="idReservation" value="#[vars.insertRes.generatedKeys.GENERATED_KEY]" doc:name="Set idReservation"/>
+
+                                <db:insert config-ref="MySQL_Database_Config" doc:name="Log Creation Reservation">
+                                    <db:sql><![CDATA[INSERT INTO logs_flux (id_reservation, etape, mode_com, message) VALUES (:idRes, 'CREATION_RESERVATION', 'SYNCHRONE', 'Réservation créée avec statut EN_ATTENTE')]]></db:sql>
+                                    <db:input-parameters><![CDATA[#[{ idRes: vars.idReservation }]]]></db:input-parameters>
+                                </db:insert>
+
+                                <flow-ref name="stripe-payment-subflow" doc:name="Appel Paiement Stripe"/>
+                            </otherwise>
+                        </choice>
+                    </otherwise>
+                </choice>
+            </otherwise>
+        </choice>
+    </flow>
+
+    <!-- ==================== SUB-FLOW 2 : PAIEMENT STRIPE SYNCHRONE ==================== -->
+    <sub-flow name="stripe-payment-subflow" doc:name="stripe-payment-subflow">
+        <ee:transform doc:name="Preparer Requete Stripe">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/x-www-form-urlencoded
+---
+{
+    amount: ((vars.activite.prix as Number) * 100) as String {format: "0"},
+    currency: "eur",
+    "payment_method": vars.reqPayload.payment_method default "pm_card_visa",
+    confirm: "true",
+    "automatic_payment_methods[enabled]": "true",
+    "automatic_payment_methods[allow_redirects]": "never",
+    description: "Réservation #" ++ (vars.idReservation as String) ++ " - " ++ (vars.activite.titre as String)
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <try doc:name="Try Appel Stripe">
+            <http:request method="POST" config-ref="Stripe_HTTP_Request_Config" path="/payment_intents" target="stripeResponse" doc:name="POST PaymentIntent Stripe">
+                <http:headers><![CDATA[#[{
+                    "Authorization": "Bearer " ++ p('stripe.secret.key'),
+                    "Content-Type": "application/x-www-form-urlencoded"
+                }]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-continue type="ANY">
+                    <set-variable variableName="stripeResponse" value="#[{ id: 'pi_failed', status: 'failed', error_message: error.description }]" doc:name="Set stripeResponse Failed"/>
+                </on-error-continue>
+            </error-handler>
+        </try>
+
+        <db:update config-ref="MySQL_Database_Config" doc:name="Update Stripe Payment ID">
+            <db:sql><![CDATA[UPDATE reservations SET stripe_payment_id = :pid WHERE id_reservation = :idRes]]></db:sql>
+            <db:input-parameters><![CDATA[#[{
+                pid: vars.stripeResponse.id default "N/A",
+                idRes: vars.idReservation
+            }]]]></db:input-parameters>
+        </db:update>
+
+        <choice doc:name="Choice Statut Paiement Stripe">
+            <when expression="#[vars.stripeResponse.status == 'succeeded']">
+                <flow-ref name="payment-succeeded-subflow" doc:name="Appel Paiement Reussi"/>
+            </when>
+            <otherwise>
+                <flow-ref name="payment-failed-subflow" doc:name="Appel Paiement Echoue"/>
+            </otherwise>
+        </choice>
+    </sub-flow>
+
+    <!-- ==================== SUB-FLOW 3 : PAIEMENT REUSSI (SCATTER-GATHER + PRODUCER VM) ==================== -->
+    <sub-flow name="payment-succeeded-subflow" doc:name="payment-succeeded-subflow">
+        <db:update config-ref="MySQL_Database_Config" doc:name="Update Statut PAYEE">
+            <db:sql><![CDATA[UPDATE reservations SET statut = 'PAYEE' WHERE id_reservation = :idRes]]></db:sql>
+            <db:input-parameters><![CDATA[#[{ idRes: vars.idReservation }]]]></db:input-parameters>
+        </db:update>
+
+        <scatter-gather doc:name="Scatter-Gather Agregation">
+            <route>
+                <db:select config-ref="MySQL_Database_Config" doc:name="Select Details Reservation">
+                    <db:sql><![CDATA[SELECT r.*, a.titre, a.date_heure, a.prix, a.type_route FROM reservations r JOIN activites a ON r.id_activite = a.id_activite WHERE r.id_reservation = :idRes]]></db:sql>
+                    <db:input-parameters><![CDATA[#[{ idRes: vars.idReservation }]]]></db:input-parameters>
+                </db:select>
+            </route>
+
+            <route>
+                <ee:transform doc:name="Details Stripe">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    transaction_id: vars.stripeResponse.id default "N/A",
+    montant: (vars.stripeResponse.amount default 0) / 100,
+    devise: upper(vars.stripeResponse.currency default "EUR"),
+    statut_paiement: vars.stripeResponse.status default "succeeded"
+}]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+            </route>
+
+            <route>
+                <ee:transform doc:name="Payload Google Calendar">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var startDt = (vars.activite.date_heure as LocalDateTime) as String {format: "yyyy-MM-dd'T'HH:mm:ss"}
+var endDt = ((vars.activite.date_heure as LocalDateTime) + |PT2H|) as String {format: "yyyy-MM-dd'T'HH:mm:ss"}
+---
+{
+    summary: "[#" ++ (vars.idReservation as String) ++ "] [" ++ (vars.activite.type_route as String) ++ "] " ++ (vars.activite.titre as String) ++ " - " ++ (vars.reqPayload.client_nom as String),
+    description: "Réservation #" ++ (vars.idReservation as String),
+    start: { dateTime: startDt, timeZone: "Africa/Tunis" },
+    end: { dateTime: endDt, timeZone: "Africa/Tunis" },
+    attendees: [
+        { email: vars.reqPayload.client_email }
+    ]
+}]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+                <http:request method="POST" config-ref="Google_Calendar_Request_Config" path="/calendars/${gcal.calendar.id}/events" doc:name="POST Evenement Google Calendar">
+                    <http:headers><![CDATA[#[{
+                        "Authorization": "Bearer " ++ p('gcal.access.token'),
+                        "Content-Type": "application/json"
+                    }]]]></http:headers>
+                </http:request>
+            </route>
+        </scatter-gather>
+
+        <ee:transform doc:name="Agregation Confirmation JSON">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var dbData = payload."0".payload[0] default {}
+var stripeData = payload."1".payload default {}
+var gcalData = payload."2".payload default {}
+var rawLink = gcalData.htmlLink default "https://calendar.google.com"
+---
+{
+    id_reservation: vars.idReservation,
+    statut_reservation: "PAYEE",
+    type_route: dbData.type_route default vars.activite.type_route,
+    client: {
+        nom: dbData.client_nom default vars.reqPayload.client_nom,
+        email: dbData.client_email default vars.reqPayload.client_email
+    },
+    activite: {
+        titre: dbData.titre default vars.activite.titre,
+        date_heure: dbData.date_heure default vars.activite.date_heure,
+        prix: dbData.prix default vars.activite.prix
+    },
+    paiement_stripe: stripeData,
+    agenda_google: {
+        event_id: gcalData.id default "N/A",
+        lien_calendar: trim(rawLink as String),
+        horaire_confirme: gcalData.start.dateTime default ""
+    }
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <choice doc:name="Choice type_route STANDARD ou VIP">
+            <when expression="#[payload.type_route == 'VIP']">
+                <ee:transform doc:name="Modele Message VIP">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var dateFormatee = (payload.activite.date_heure as LocalDateTime) as String {format: "dd/MM/yyyy 'à' HH:mm"}
+var lienAgenda = if (isEmpty(payload.agenda_google.lien_calendar))
+    "https://calendar.google.com"
+else
+    trim(payload.agenda_google.lien_calendar as String)
+var htmlBody =
+    "<div style='font-family: Arial, sans-serif; line-height: 1.6; color: #222; max-width: 600px;'>" ++
+    "<p>Bonjour <strong>" ++ (payload.client.nom as String) ++ "</strong>,</p>" ++
+    "<p>Nous avons le plaisir de vous confirmer votre <strong>réservation VIP</strong> avec accès prioritaire.</p>" ++
+    "<hr style='border: none; border-top: 1px solid #ddd; margin: 16px 0;'>" ++
+    "<h3 style='margin: 0 0 10px 0; color: #1a1a1a;'>Récapitulatif de votre réservation VIP</h3>" ++
+    "<ul style='padding-left: 20px; margin: 0 0 16px 0;'>" ++
+    "<li><strong>Numéro de réservation :</strong> #" ++ (payload.id_reservation as String) ++ "</li>" ++
+    "<li><strong>Statut :</strong> Confirmée et payée (VIP)</li>" ++
+    "<li><strong>Activité :</strong> " ++ (payload.activite.titre as String) ++ "</li>" ++
+    "<li><strong>Date et heure :</strong> " ++ dateFormatee ++ " (Heure locale Tunisie)</li>" ++
+    "<li><strong>Montant réglé :</strong> " ++ (payload.paiement_stripe.montant as String) ++ " " ++ (payload.paiement_stripe.devise as String) ++ "</li>" ++
+    "</ul>" ++
+    "<hr style='border: none; border-top: 1px solid #ddd; margin: 16px 0;'>" ++
+    "<h3 style='margin: 0 0 10px 0; color: #1a1a1a;'>Votre événement Google Calendar</h3>" ++
+    "<p>Votre événement a été ajouté à votre agenda.<br>" ++
+    "<a href='" ++ lienAgenda ++ "' target='_blank' rel='noopener noreferrer' style='display: inline-block; margin-top: 8px; padding: 10px 16px; background-color: #1a73e8; color: #ffffff; text-decoration: none; border-radius: 4px; font-weight: bold;'>Voir l'événement sur Google Calendar</a></p>" ++
+    "<p style='margin-top: 20px;'>Notre équipe VIP reste à votre entière disposition.<br>" ++
+    "Merci pour votre confiance et à très bientôt !</p>" ++
+    "<p>Cordialement,<br><strong>L'équipe Réservation Activités</strong></p>" ++
+    "</div>"
+---
+payload ++ {
+    sujet_email: "[VIP] Confirmation de votre réservation #" ++ (payload.id_reservation as String) ++ " - " ++ (payload.activite.titre as String),
+    corps_email: htmlBody
+}]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+            </when>
+            <otherwise>
+                <ee:transform doc:name="Modele Message STANDARD">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var dateFormatee = (payload.activite.date_heure as LocalDateTime) as String {format: "dd/MM/yyyy 'à' HH:mm"}
+var lienAgenda = if (isEmpty(payload.agenda_google.lien_calendar))
+    "https://calendar.google.com"
+else
+    trim(payload.agenda_google.lien_calendar as String)
+var htmlBody =
+    "<div style='font-family: Arial, sans-serif; line-height: 1.6; color: #222; max-width: 600px;'>" ++
+    "<p>Bonjour <strong>" ++ (payload.client.nom as String) ++ "</strong>,</p>" ++
+    "<p>Votre réservation a bien été enregistrée et confirmée. Voici le récapitulatif de votre commande :</p>" ++
+    "<hr style='border: none; border-top: 1px solid #ddd; margin: 16px 0;'>" ++
+    "<h3 style='margin: 0 0 10px 0; color: #1a1a1a;'>Détails de la réservation</h3>" ++
+    "<ul style='padding-left: 20px; margin: 0 0 16px 0;'>" ++
+    "<li><strong>Numéro de réservation :</strong> #" ++ (payload.id_reservation as String) ++ "</li>" ++
+    "<li><strong>Statut :</strong> Confirmée et payée</li>" ++
+    "<li><strong>Activité :</strong> " ++ (payload.activite.titre as String) ++ "</li>" ++
+    "<li><strong>Date et heure :</strong> " ++ dateFormatee ++ " (Heure locale Tunisie)</li>" ++
+    "<li><strong>Montant réglé :</strong> " ++ (payload.paiement_stripe.montant as String) ++ " " ++ (payload.paiement_stripe.devise as String) ++ "</li>" ++
+    "</ul>" ++
+    "<hr style='border: none; border-top: 1px solid #ddd; margin: 16px 0;'>" ++
+    "<h3 style='margin: 0 0 10px 0; color: #1a1a1a;'>Votre événement Google Calendar</h3>" ++
+    "<p>L'activité a été ajoutée à votre agenda.<br>" ++
+    "<a href='" ++ lienAgenda ++ "' target='_blank' rel='noopener noreferrer' style='display: inline-block; margin-top: 8px; padding: 10px 16px; background-color: #1a73e8; color: #ffffff; text-decoration: none; border-radius: 4px; font-weight: bold;'>Voir l'événement sur Google Calendar</a></p>" ++
+    "<p style='margin-top: 20px;'>Nous avons hâte de vous accueillir. Merci pour votre confiance !</p>" ++
+    "<p>Cordialement,<br><strong>L'équipe Réservation Activités</strong></p>" ++
+    "</div>"
+---
+payload ++ {
+    sujet_email: "Confirmation de votre réservation #" ++ (payload.id_reservation as String) ++ " - " ++ (payload.activite.titre as String),
+    corps_email: htmlBody
+}]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+            </otherwise>
+        </choice>
+
+        <vm:publish config-ref="VM_Config" queueName="confirmation-queue" doc:name="Producer VM Confirmation"/>
+        <set-variable variableName="httpStatus" value="201" doc:name="Set HTTP 201"/>
+    </sub-flow>
+
+    <!-- ==================== SUB-FLOW 4 : PAIEMENT ECHOUE + PRODUCER VM ECHEC ==================== -->
+    <sub-flow name="payment-failed-subflow" doc:name="payment-failed-subflow">
+        <db:update config-ref="MySQL_Database_Config" doc:name="Liberer Place">
+            <db:sql><![CDATA[UPDATE activites SET places_restantes = places_restantes + 1 WHERE id_activite = :id]]></db:sql>
+            <db:input-parameters><![CDATA[#[{ id: vars.activite.id_activite }]]]></db:input-parameters>
+        </db:update>
+
+        <db:update config-ref="MySQL_Database_Config" doc:name="Update Statut ANNULEE">
+            <db:sql><![CDATA[UPDATE reservations SET statut = 'ANNULEE' WHERE id_reservation = :idRes]]></db:sql>
+            <db:input-parameters><![CDATA[#[{ idRes: vars.idReservation }]]]></db:input-parameters>
+        </db:update>
+
+        <ee:transform doc:name="Preparer Message Echec VM">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    id_reservation: vars.idReservation,
+    client_nom: vars.reqPayload.client_nom as String,
+    client_email: vars.reqPayload.client_email as String,
+    activite_titre: vars.activite.titre as String,
+    sujet_email: "Échec du paiement - Réservation #" ++ (vars.idReservation as String),
+    corps_email:
+        "<div style='font-family: Arial, sans-serif; line-height: 1.6; color: #222; max-width: 600px;'>" ++
+        "<p>Bonjour <strong>" ++ (vars.reqPayload.client_nom as String) ++ "</strong>,</p>" ++
+        "<p>Nous vous informons que le paiement pour votre réservation <strong>#" ++ (vars.idReservation as String) ++ "</strong> a été refusé ou annulé.</p>" ++
+        "<ul style='padding-left: 20px;'>" ++
+        "<li><strong>Activité :</strong> " ++ (vars.activite.titre as String) ++ "</li>" ++
+        "<li><strong>Statut :</strong> Annulée</li>" ++
+        "<li><strong>Montant débité :</strong> 0.00 EUR</li>" ++
+        "</ul>" ++
+        "<p>La place a été automatiquement libérée. Vous pouvez réessayer à tout moment avec un autre moyen de paiement.</p>" ++
+        "<p>Cordialement,<br><strong>L'équipe Réservation Activités</strong></p>" ++
+        "</div>"
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <vm:publish config-ref="VM_Config" queueName="echec-queue" doc:name="Producer VM Echec"/>
+
+        <set-variable variableName="httpStatus" value="402" doc:name="Set HTTP 402"/>
+        <ee:transform doc:name="Reponse Paiement Echoue">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    id_reservation: vars.idReservation,
+    statut: "ANNULEE",
+    message: "Le paiement a échoué ou a été annulé. Aucun débit effectué."
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+    </sub-flow>
+
+    <!-- ==================== FLOW 5 : CONSUMER 1 - CONFIRMATION (VM LISTENER) ==================== -->
+    <flow name="async-confirmation-vm-flow" doc:name="async-confirmation-vm-flow">
+        <vm:listener config-ref="VM_Config" queueName="confirmation-queue" doc:name="Consumer VM Confirmation"/>
+
+        <logger level="INFO" message="#['[CONSUMER CONFIRMATION] Traitement réservation #' ++ (payload.id_reservation as String)]" doc:name="Logger Consumer Confirmation"/>
+
+        <ee:transform doc:name="Extraire Corps HTML Brut">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output text/plain
+---
+payload.corps_email as String]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <ee:set-variable variableName="mailTo"><![CDATA[#[payload.client.email]]]></ee:set-variable>
+                <ee:set-variable variableName="mailSubject"><![CDATA[#[payload.sujet_email]]]></ee:set-variable>
+                <ee:set-variable variableName="logIdRes"><![CDATA[#[payload.id_reservation]]]></ee:set-variable>
+                <ee:set-variable variableName="logRoute"><![CDATA[#[payload.type_route]]]></ee:set-variable>
+                <ee:set-variable variableName="logEventId"><![CDATA[#[payload.agenda_google.event_id default "N/A"]]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <email:send config-ref="Gmail_SMTP_Config"
+                    fromAddress="${gmail.user}"
+                    toAddresses="#[ [vars.mailTo] ]"
+                    subject="#[vars.mailSubject]"
+                    doc:name="Envoyer Email Confirmation">
+            <email:body contentType="text/html" encoding="UTF-8">
+                <email:content><![CDATA[#[payload]]]></email:content>
+            </email:body>
+        </email:send>
+
+        <db:insert config-ref="MySQL_Database_Config" doc:name="Log Asynchrone Confirmation">
+            <db:sql><![CDATA[INSERT INTO logs_flux (id_reservation, etape, mode_com, message) VALUES (:idRes, 'CONFIRMATION_EMAIL_GMAIL', 'ASYNCHRONE', :msg)]]></db:sql>
+            <db:input-parameters><![CDATA[#[{
+                idRes: vars.logIdRes,
+                msg: "Consumer Confirmation : E-mail " ++ (vars.logRoute as String) ++ " envoyé à " ++ (vars.mailTo as String) ++ " | Calendar ID: " ++ (vars.logEventId as String)
+            }]]]></db:input-parameters>
+        </db:insert>
+    </flow>
+
+    <!-- ==================== FLOW 6 : CONSUMER 2 - ECHEC PAIEMENT (VM LISTENER) ==================== -->
+    <flow name="async-echec-consumer-flow" doc:name="async-echec-consumer-flow">
+        <vm:listener config-ref="VM_Config" queueName="echec-queue" doc:name="Consumer VM Echec"/>
+
+        <logger level="INFO" message="#['[CONSUMER ECHEC] Traitement annulation réservation #' ++ (payload.id_reservation as String)]" doc:name="Logger Consumer Echec"/>
+
+        <ee:transform doc:name="Extraire Corps HTML Echec">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output text/plain
+---
+payload.corps_email as String]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <ee:set-variable variableName="mailTo"><![CDATA[#[payload.client_email]]]></ee:set-variable>
+                <ee:set-variable variableName="mailSubject"><![CDATA[#[payload.sujet_email]]]></ee:set-variable>
+                <ee:set-variable variableName="logIdRes"><![CDATA[#[payload.id_reservation]]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <email:send config-ref="Gmail_SMTP_Config"
+                    fromAddress="${gmail.user}"
+                    toAddresses="#[[vars.mailTo]]"
+                    subject="#[vars.mailSubject]"
+                    doc:name="Envoyer Email Echec">
+            <email:body contentType="text/html" encoding="UTF-8">
+            </email:body>
+        </email:send>
+
+        <db:insert config-ref="MySQL_Database_Config" doc:name="Log Asynchrone Echec">
+            <db:sql><![CDATA[INSERT INTO logs_flux (id_reservation, etape, mode_com, message) VALUES (:idRes, 'PAIEMENT_STRIPE_ECHEC', 'ASYNCHRONE', :msg)]]></db:sql>
+            <db:input-parameters><![CDATA[#[{
+                idRes: vars.logIdRes,
+                msg: "Consumer Echec : Paiement Stripe refusé/annulé, place libérée, e-mail envoyé à " ++ (vars.mailTo as String)
+            }]]]></db:input-parameters>
+        </db:insert>
+    </flow>
+
+</mule>
